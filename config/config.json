@@ -1,12 +1,6 @@
 {
   "project": "RootGuard",
   "schema_version": "1.0",
-  "file_integrity": {
-    "algorithm": "sha256",
-    "trusted_baseline": null,
-    "paths": []
-  },
-  "kernel_modules": {
-    "expected_modules": []
-  }
+  "file_integrity": {"algorithm": "sha256", "trusted_baseline": null, "paths": []},
+  "kernel_modules": {"expected_modules": []}
 }
