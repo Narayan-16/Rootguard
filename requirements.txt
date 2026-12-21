@@ -1,0 +1,2 @@
+# RootGuard core currently uses the Python standard library.
+# Add pinned third-party dependencies only when a module needs them.
