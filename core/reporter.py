@@ -2,7 +2,6 @@
 import json
 from pathlib import Path
 
-
 def write_json(report: dict, destination: str | Path) -> Path:
     path = Path(destination)
     path.parent.mkdir(parents=True, exist_ok=True)
