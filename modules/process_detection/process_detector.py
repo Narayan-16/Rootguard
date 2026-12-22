@@ -72,8 +72,110 @@ def get_ps_processes():
         print("[+] Total PS processes:", len(ps_pids))
 
         return ps_pids
+    # ============================================================
+# 4A. PROCESS START TIME EXTRACTION
 # ============================================================
-# 4. PROCESS COLLECTION USING /PROC FILESYSTEM
+
+def get_start_ticks(pid):
+
+    # Construct the process stat file path
+    stat_path = f"/proc/{pid}/stat"
+
+    # Open and read the stat file
+    with open(stat_path, "rb") as file:
+
+        data = file.read()
+
+    # Locate the last closing parenthesis of the process name
+    closing_bracket = data.rfind(b")")
+
+    # Validate the process record
+    if closing_bracket == -1:
+
+        raise ValueError("Invalid process stat format")
+
+    # Extract fields after the process name
+    fields = data[closing_bracket + 1:].split()
+
+    # Validate the number of available fields
+    if len(fields) < 20:
+
+        raise ValueError("Incomplete process stat data")
+
+    # Extract field 22 - process start time
+    start_ticks = int(fields[19])
+
+    return start_ticks
+# ============================================================
+# 4B. PROCESS IDENTITY COLLECTION USING /PROC
+# ============================================================
+
+def get_proc_identities():
+
+    print("\n[*] Collecting process identities...")
+
+    # Dictionary to store PID and start time
+    proc_processes = {}
+
+    # List to store collection problems
+    collection_errors = []
+
+    # Read all entries from /proc
+    for entry in os.listdir("/proc"):
+
+        # Ignore non-numeric entries
+        if not entry.isdigit():
+            continue
+
+        # Convert PID into integer
+        pid = int(entry)
+
+        try:
+
+            # Retrieve process start time
+            start_ticks = get_start_ticks(pid)
+
+            # Store PID and start time
+            proc_processes[pid] = start_ticks
+
+        except FileNotFoundError:
+
+            collection_errors.append({
+                "pid": pid,
+                "reason": "Process record disappeared"
+            })
+
+        except PermissionError:
+
+            collection_errors.append({
+                "pid": pid,
+                "reason": "Permission denied"
+            })
+
+        except (ValueError, OSError) as error:
+
+            collection_errors.append({
+                "pid": pid,
+                "reason": str(error)
+            })
+
+    # Verify scanner visibility
+    if os.getpid() not in proc_processes:
+
+        raise RuntimeError(
+            "Scanner identity unavailable in /proc"
+        )
+
+    # Display collection summary
+    print("[+] Process identities collected:",
+          len(proc_processes))
+
+    print("[+] Collection issues:",
+          len(collection_errors))
+
+    return proc_processes, collection_errors
+# ============================================================
+# 4C. PROCESS COLLECTION USING /PROC FILESYSTEM
 # ============================================================
 
 def get_proc_processes():
