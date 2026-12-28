@@ -1,14 +1,16 @@
 # ============================================================
 # ROOTGUARD | M01 - PROCESS LIST DISCREPANCY DETECTION
-# Narayan Patel | C-DAC PGCP-ITISS | Review revision 0.2
+# Narayan Patel | C-DAC PGCP-ITISS | Revision 0.3
 # ============================================================
 """Compare visible Linux PIDs with two /proc identity samples per pass.
 
-A completed scan returns 0. Read scan_status and comparison_complete in
-the report for the verdict. Both observations depend on the same kernel.
+The default scan preserves v0.2. Use --probe-pids to look up numeric PID
+paths once, then verify direct-only candidates during all three passes.
+All observations depend on the same Linux procfs and visibility policy.
 """
 
 # 1. IMPORTS AND SETTINGS
+import argparse
 import json
 import os
 import platform
@@ -22,6 +24,7 @@ from tempfile import NamedTemporaryFile
 TOTAL_PASSES = 3
 SCAN_INTERVAL = 0.5
 PS_TIMEOUT = 5
+MAX_PROBE_ISSUES = 64
 
 
 # 2. SYSTEM INFORMATION
@@ -127,6 +130,93 @@ def get_proc_identities():
     return identities, issues
 
 
+# 4C. OPTIONAL DIRECT LOOKUPS BY NUMERIC PID
+def read_pid_max():
+    """Linux allocates PIDs below this exclusive wraparound value."""
+    with open("/proc/sys/kernel/pid_max", "rb") as file:
+        raw = file.read().strip()
+    if not raw.isdigit() or not 2 <= int(raw) <= 2**22:
+        raise ValueError("Invalid Linux pid_max")
+    return int(raw)
+
+
+def is_process_leader(pid):
+    """A non-leader thread has its own numeric path but a different Tgid."""
+    values = {}
+    with open(f"/proc/{pid}/status", "rb") as file:
+        for line in file:
+            key, _, value = line.partition(b":")
+            if key not in (b"Tgid", b"Pid"):
+                continue
+            value = value.strip()
+            if key in values or not value.isdigit() or int(value) <= 0:
+                raise ValueError("Invalid Pid or Tgid in status")
+            values[key] = int(value)
+            if len(values) == 2:
+                break
+    if values.get(b"Pid") != pid or b"Tgid" not in values:
+        raise ValueError("Missing Tgid or mismatched Pid in status")
+    return values[b"Tgid"] == pid
+
+
+def record_probe_issue(evidence, pid, stage, error):
+    """Bound the error list when the mount denies many reads."""
+    info = evidence.probe
+    info["read_issues"] += 1
+    info["coverage_complete"] = False
+    evidence.errors.append({"pid": pid, "reason": str(error), "stage": stage})
+    if info["read_issues"] >= MAX_PROBE_ISSUES:
+        raise RuntimeError("Too many direct lookup issues to continue safely")
+
+
+def probe_pids(evidence, limit=None):
+    """Discover leaders independently of directory enumeration, once per run."""
+    info = evidence.probe = {
+        "requested_limit": limit, "attempted": 0, "leaders_found": 0,
+        "read_issues": 0, "coverage_complete": False, "stage": "pid_max",
+    }
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("The inclusive probe limit must be a positive integer")
+    maximum = read_pid_max()
+    last = maximum - 1 if limit is None else min(limit, maximum - 1)
+    info.update(pid_max_exclusive=maximum, last_pid=last, stage="discovery")
+    print(f"[*] Direct PID discovery: 1 through {last} (once)", flush=True)
+    leaders = set()
+    for pid in range(1, last + 1):
+        info["attempted"] = pid
+        try:
+            if is_process_leader(pid):
+                leaders.add(pid)
+                info["leaders_found"] += 1
+        except (FileNotFoundError, ProcessLookupError):
+            # Most numbers have no live process. A missing path proves nothing.
+            continue
+        except (PermissionError, ValueError) as error:
+            record_probe_issue(evidence, pid, "discovery", error)
+        # Unexpected I/O failures propagate to main() and produce ERROR.
+
+    if os.getpid() <= last and os.getpid() not in leaders:
+        raise RuntimeError("Direct PID lookup could not validate the scanner")
+    info["stage"] = "complete"
+    info["coverage_complete"] = last == maximum - 1 and not info["read_issues"]
+    print(f"[+] Direct discovery found {len(leaders)} process leaders")
+    return leaders
+
+
+def direct_identities(pids, evidence, stage):
+    """Recheck only relevant paths. An exit or thread transition is uncertain."""
+    identities = {}
+    for pid in sorted(pids):
+        try:
+            if is_process_leader(pid):
+                identities[pid] = get_start_ticks(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except (PermissionError, ValueError) as error:
+            record_probe_issue(evidence, pid, stage, error)
+    return identities
+
+
 # 5A. IDENTITY-AWARE PROCESS COMPARISON
 def compare_processes(before, ps_pids, after, *, record=None):
     """Return missing (PID, start_ticks) pairs and uncertain PID numbers."""
@@ -186,12 +276,17 @@ class ScanEvidence:
         self.uncertain = set()
         self.errors = []
         self.passes = []
+        self.probe = None
+        self.direct_counts = Counter()
 
 
-def multiple_pass_verification(evidence=None):
-    """Read /proc before and after ps. Keep the original four return values."""
+def multiple_pass_verification(evidence=None, *, probe=False, probe_limit=None):
+    """Keep v0.2 return values. Pass ScanEvidence to inspect direct_counts."""
     if evidence is None:
         evidence = ScanEvidence()
+    if probe_limit is not None and not probe:
+        raise ValueError("A probe limit requires direct lookup mode")
+    leaders = probe_pids(evidence, probe_limit) if probe else set()
     for number in range(1, TOTAL_PASSES + 1):
         print(f"\n[*] SCAN PASS {number}/{TOTAL_PASSES}")
         record = {"pass_number": number, "stage": "proc_before"}
@@ -199,6 +294,12 @@ def multiple_pass_verification(evidence=None):
         before, errors_before = get_proc_identities()
         record["errors_before"] = errors_before
         evidence.errors.extend(errors_before)
+
+        if probe:
+            # A listed but unreadable PID is evidence of a read problem.
+            record["stage"] = "direct_before"
+            watch = leaders - before.keys() - {x["pid"] for x in errors_before}
+            direct_before = direct_identities(watch, evidence, f"{number}:direct_before")
 
         record["stage"] = "ps"
         ps_pids = get_ps_processes()
@@ -208,14 +309,45 @@ def multiple_pass_verification(evidence=None):
         record["errors_after"] = errors_after
         evidence.errors.extend(errors_after)
 
+        if probe:
+            record["stage"] = "direct_after"
+            # Require absence from BOTH listings and from ps in the same pass.
+            absent = watch - after.keys() - ps_pids - {x["pid"] for x in errors_after}
+            direct_after = direct_identities(absent, evidence, f"{number}:direct_after")
+            confirmed = {
+                (pid, ticks) for pid, ticks in direct_after.items()
+                if direct_before.get(pid) == ticks
+            }
+            verified = {pid for pid, _ in confirmed}
+            ambiguous = absent - verified
+            record["direct_only"] = [
+                {"pid": pid, "start_ticks": ticks} for pid, ticks in sorted(confirmed)
+            ]
+            record["direct_uncertain_pids"] = sorted(ambiguous)
+            print("Direct only        :", sorted(verified))
+            print("Direct uncertain   :", sorted(ambiguous))
+
         record["stage"] = "comparison"
         candidates, uncertain = compare_processes(before, ps_pids, after, record=record)
+        if probe:
+            evidence.direct_counts.update(confirmed)
+            uncertain.update(ambiguous)
         evidence.counts.update(candidates)
         evidence.uncertain.update(uncertain)
         record["stage"] = "complete"
         if number < TOTAL_PASSES:
             time.sleep(SCAN_INTERVAL)
 
+    if probe:
+        info = evidence.probe
+        info["stage"] = "verify_pid_max"
+        info["pid_max_at_end"] = read_pid_max()
+        if info["pid_max_at_end"] != info["pid_max_exclusive"]:
+            info["coverage_complete"] = False
+            evidence.errors.append({"pid": None, "reason": "pid_max changed during scan"})
+        info["stage"] = "complete"
+        if not info["coverage_complete"]:
+            print("[!] Direct lookup coverage is incomplete. See direct_probe in JSON.")
     return evidence.counts, evidence.uncertain, evidence.errors, TOTAL_PASSES
 
 
@@ -245,9 +377,11 @@ def save_report(report, timestamp):
 def generate_json_report(
     persistent, temporary, all_uncertain, all_errors, total_passes,
     discrepancy_counter, *, passes=None, failure_status=None,
+    direct_probe=None, direct_counts=None,
 ):
     """Use one verdict for the terminal and for the team JSON report."""
-    incomplete = bool(failure_status or temporary or all_uncertain or all_errors)
+    partial_range = direct_probe is not None and not direct_probe["coverage_complete"]
+    incomplete = bool(failure_status or temporary or all_uncertain or all_errors or partial_range)
     if failure_status:
         status = failure_status
     elif persistent:
@@ -259,7 +393,10 @@ def generate_json_report(
 
     timestamp = datetime.now().astimezone()
     findings = []
-    for identity, count in sorted(discrepancy_counter.items()):
+    direct_counts = direct_counts or Counter()
+    combined = Counter(discrepancy_counter)
+    combined.update(direct_counts)
+    for identity, count in sorted(combined.items()):
         pid, ticks = identity
         findings.append({
             "pid": pid,
@@ -267,6 +404,9 @@ def generate_json_report(
             "occurrences": count,
             "status": "REVIEW" if identity in persistent else "UNKNOWN",
         })
+        if direct_probe is not None:
+            findings[-1]["direct_only_occurrences"] = direct_counts.get(identity, 0)
+            findings[-1]["listed_missing_ps_occurrences"] = discrepancy_counter.get(identity, 0)
 
     completed = total_passes if passes is None else sum(
         item["stage"] == "complete" for item in passes
@@ -294,13 +434,15 @@ def generate_json_report(
         "errors": all_errors,
         "passes": passes if passes is not None else [],
     }
+    if direct_probe is not None:
+        report["direct_probe"] = direct_probe
     path = save_report(report, timestamp)
     print("[+] Report location:", path)
     return report
 
 
 # 6B. MAIN FUNCTION AND FINAL SUMMARY
-def main():
+def main(*, probe=False, probe_limit=None):
     system_information()
     evidence = ScanEvidence()
     failure_status = None
@@ -309,17 +451,23 @@ def main():
         evidence.errors.append({"pid": None, "reason": "Linux environment required"})
     else:
         try:
-            multiple_pass_verification(evidence)
+            multiple_pass_verification(evidence, probe=probe, probe_limit=probe_limit)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             failure_status = "ERROR"
+            if evidence.probe is not None:
+                evidence.probe["coverage_complete"] = False
             evidence.errors.append({"pid": None, "reason": str(error)})
 
     # Always compare counts with the requested number of passes. One successful
     # pass out of three can never establish a persistent discrepancy.
+    # Keep different observation types separate. One direct-only sighting
+    # plus two ordinary omissions cannot establish three direct-only sightings.
+    identities = set(evidence.counts) | set(evidence.direct_counts)
     persistent = {
-        identity for identity, count in evidence.counts.items() if count == TOTAL_PASSES
+        key for key in identities
+        if max(evidence.counts[key], evidence.direct_counts[key]) == TOTAL_PASSES
     }
-    temporary = set(evidence.counts) - persistent
+    temporary = identities - persistent
     for error in evidence.errors:
         print("[!] Collection issue:", error)
 
@@ -328,6 +476,7 @@ def main():
             persistent, temporary, evidence.uncertain, evidence.errors,
             TOTAL_PASSES, evidence.counts, passes=evidence.passes,
             failure_status=failure_status,
+            direct_probe=evidence.probe, direct_counts=evidence.direct_counts,
         )
     except (OSError, ValueError, TypeError) as error:
         print("[ERROR] Could not save the M01 report:", error)
@@ -343,9 +492,15 @@ def main():
     print("Temporary discrepancies    :", summary["temporary_discrepancies"])
     print("Uncertain PIDs             :", summary["uncertain_pids"])
     print("Collection errors          :", summary["collection_errors"])
+    if evidence.probe is not None:
+        print("Direct PID checks attempted:", evidence.probe["attempted"])
+        print("Direct coverage complete   :", evidence.probe["coverage_complete"])
     for item in report["findings"]:
         print(f"PID {item['pid']} | Start ticks {item['start_ticks']} | "
               f"Occurrences {item['occurrences']} | {item['status']}")
+        if "direct_only_occurrences" in item:
+            print("  Direct only:", item["direct_only_occurrences"],
+                  "| Listed but missing from ps:", item["listed_missing_ps_occurrences"])
 
     status = report["scan_status"]
     messages = {
@@ -363,4 +518,12 @@ def main():
 
 # 7. PROGRAM ENTRY POINT
 if __name__ == "__main__":
-    raise SystemExit(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--probe-pids", action="store_true",
+                        help="probe numeric /proc paths once (may take millions of reads)")
+    parser.add_argument("--probe-limit", type=int, metavar="LAST_PID",
+                        help="with --probe-pids, stop at this inclusive PID (partial range)")
+    args = parser.parse_args()
+    if args.probe_limit is not None and (not args.probe_pids or args.probe_limit < 1):
+        parser.error("--probe-limit requires --probe-pids and a positive integer")
+    raise SystemExit(main(probe=args.probe_pids, probe_limit=args.probe_limit))
