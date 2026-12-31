@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "mode": "SYNTHETIC",
+  "identity": {
+    "os_id": "synthetic",
+    "kernel_release": "test-kernel",
+    "build_id": "fixture-build-01",
+    "architecture": "x86_64",
+    "native_abi": "x86_64",
+    "table_role": "TRACING_METADATA"
+  },
+  "region_id": "toy-region",
+  "region_size": 500,
+  "kind": "reference",
+  "reference_id": "fixture-01",
+  "entries": [
+    [
+      0,
+      100
+    ],
+    [
+      1,
+      200
+    ],
+    [
+      3,
+      300
+    ]
+  ],
+  "sha256": "890d65645edb905a5489a77bb13033baf76ee787f184118ede6ca172e7c90904"
+}
