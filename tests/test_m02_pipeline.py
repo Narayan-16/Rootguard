@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from modules.syscall_inspection import scan
 from modules.syscall_inspection.syscall_checker import scan_synthetic
@@ -32,7 +33,9 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(result["evidence"]["live_comparison_performed"])
         self.assertFalse(result["evidence"]["execution_path_integrity_verified"])
 
-    def test_default_live_scan_is_unsupported(self):
+    @patch("modules.syscall_inspection.syscall_checker.collect_kernel_identity",
+           return_value={"status": "UNAVAILABLE", "build_id": None})
+    def test_default_live_scan_is_unsupported(self, _):
         result = scan()
         self.check_incomplete(result, "UNSUPPORTED")
         self.assertEqual(result["evidence"]["mode"], "LIVE")

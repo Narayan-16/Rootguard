@@ -80,4 +80,4 @@ python3 --version
 ```
 These are preliminary environment observations, not a complete build identity or evidence of live syscall integrity.
 
-**Current status (31 December 2026):** Offline synthetic comparison pipeline implemented and 34 M02 tests passed. See [pipeline.md](pipeline.md) for execution instructions, limitations and target VM handoff. Actual live inspection, reference approval and shared controller integration remain pending.
+**Current status:** Offline comparison, independent reference pin, target readiness, read-only build-ID metadata and synthetic evaluation implemented. 69 development tests passed; the user demonstrated 50 earlier tests and CANDIDATE on CentOS. An isolated scaffold scanner/reporter smoke test passed. See [final_validation.md](final_validation.md) for commands and remaining real-kernel acceptance gates. No live table comparison or trusted actual baseline is verified; full team merge/history integration remains pending.

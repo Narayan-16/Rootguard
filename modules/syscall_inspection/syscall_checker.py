@@ -7,6 +7,7 @@ from time import perf_counter
 from .collector import SyntheticCollector
 from .compatibility import collect_environment
 from .integrity import compare
+from .kernel_evidence import collect_kernel_identity
 from .reference import load_reference
 
 
@@ -33,6 +34,9 @@ def scan() -> dict:
     return _result(start, "UNSUPPORTED", False, [], {
         "mode": "LIVE", "environment": inventory["environment"],
         "reason": "No approved live collector or trusted exact-build reference configured",
+        "kernel_identity": collect_kernel_identity(inventory["environment"]["system"]),
+        "table_entries_collected": False,
+        "reference_authenticity_verified": False,
         "live_comparison_performed": False, "execution_path_integrity_verified": False,
     }, inventory["errors"])
 
