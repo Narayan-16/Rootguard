@@ -12,7 +12,15 @@ MAX_FILE_BYTES = 2_000_000
 MAX_ENTRIES = 8192
 
 
-def read_json(path: Path) -> dict:
+def read_bytes(path: Path) -> bytes:
+    with Path(path).open("rb") as stream:
+        raw = stream.read(MAX_FILE_BYTES + 1)
+    if len(raw) > MAX_FILE_BYTES:
+        raise ValueError("Input file too large")
+    return raw
+
+
+def parse_json(raw: bytes) -> dict:
     def reject_duplicates(pairs):
         result = {}
         for key, value in pairs:
@@ -21,14 +29,14 @@ def read_json(path: Path) -> dict:
             result[key] = value
         return result
 
-    with Path(path).open("rb") as stream:
-        raw = stream.read(MAX_FILE_BYTES + 1)
-    if len(raw) > MAX_FILE_BYTES:
-        raise ValueError("Input file too large")
     result = json.loads(raw, object_pairs_hook=reject_duplicates)
     if type(result) is not dict:
         raise ValueError("Expected a JSON object")
     return result
+
+
+def read_json(path: Path) -> dict:
+    return parse_json(read_bytes(path))
 
 
 def check_schema(data, fields):
@@ -63,8 +71,20 @@ def digest_entries(entries):
     return hashlib.sha256(b"ROOTGUARD-M02-ENTRIES-V1\n" + canonical.encode("ascii")).hexdigest()
 
 
-def load_reference(path: Path) -> Reference:
-    data = read_json(path)
+def load_reference(path: Path, *, expected_file_sha256: str | None = None) -> Reference:
+    """Optionally check a separate full-file pin before parsing the same bytes.
+
+    The pin's provenance must be established independently by the caller.
+    A matching pin is not proof of authenticity or live kernel compatibility.
+    """
+    raw = read_bytes(path)
+    if expected_file_sha256 is not None:
+        if (type(expected_file_sha256) is not str or len(expected_file_sha256) != 64
+                or any(c not in "0123456789abcdef" for c in expected_file_sha256)):
+            raise ValueError("Invalid reference file pin")
+        if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), expected_file_sha256):
+            raise ValueError("Reference file pin mismatch")
+    data = parse_json(raw)
     check_schema(data, {"schema_version", "mode", "kind", "reference_id", "identity",
                         "region_id", "region_size", "entries", "sha256"})
     if data["kind"] != "reference":

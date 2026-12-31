@@ -37,14 +37,17 @@ def scan() -> dict:
     }, inventory["errors"])
 
 
-def scan_synthetic(reference_path: Path, observation_path: Path) -> dict:
+def scan_synthetic(reference_path: Path, observation_path: Path, *,
+                   expected_reference_sha256: str | None = None) -> dict:
     """Compare explicit synthetic fixtures, never a live scan."""
     start = perf_counter()
     evidence = {"mode": "SYNTHETIC", "live_comparison_performed": False,
                 "execution_path_integrity_verified": False,
-                "reference_authenticity_verified": False}
+                "reference_authenticity_verified": False,
+                "reference_file_pin_verified": False}
     try:
-        reference = load_reference(reference_path)
+        reference = load_reference(reference_path, expected_file_sha256=expected_reference_sha256)
+        evidence["reference_file_pin_verified"] = expected_reference_sha256 is not None
         observed = SyntheticCollector(observation_path).collect()
         outcome = compare(reference, observed)
         evidence.update({key: value for key, value in outcome.items()
