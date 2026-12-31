@@ -42,6 +42,12 @@ def collect_preflight() -> dict:
 
     metadata = report["build_metadata"]
     metadata["kernel_version"] = platform.version()
+    if env["os_id"] == "ubuntu":
+        from .ubuntu_inventory import collect_ubuntu_packages
+        ubuntu, errors = collect_ubuntu_packages(env["kernel_release"])
+        metadata.update(ubuntu)
+        report["errors"].extend(errors)
+        return report
     if env["os_id"] not in {"centos", "rhel", "fedora", "rocky", "almalinux"}:
         report["errors"].append("RPM build inventory unavailable for this distribution")
         return report

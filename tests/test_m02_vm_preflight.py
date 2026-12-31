@@ -48,7 +48,7 @@ class PreflightTests(unittest.TestCase):
     @patch.object(preflight, "_query_rpm")
     @patch.object(preflight, "collect_environment")
     def test_other_distributions_and_non_linux_skip_rpm(self, env, rpm):
-        for system, os_id in [("Linux", "ubuntu"), ("Windows", None)]:
+        for system, os_id in [("Linux", "debian"), ("Windows", None)]:
             with self.subTest(system=system):
                 env.return_value = self.environment(system, os_id)
                 self.assertEqual(preflight.collect_preflight()["live_status"], "UNSUPPORTED")
