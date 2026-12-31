@@ -8,7 +8,7 @@ eligible for further review; it is not a supported live integrity detector.
 
 | Target | Inventory mechanism | Actual validation |
 | --- | --- | --- |
-| CentOS Stream 10, x86_64 | RPM boot-image owner and source RPM | User screenshot: release 6.12.0-267.el10.x86_64; 34 earlier tests passed. Updated package query and exact provenance pending. |
+| CentOS Stream 10, x86_64 | RPM boot-image owner and source RPM | User screenshots: CANDIDATE with no errors; 50 tests passed. Exact provenance pending. |
 | Ubuntu 24.04, x86_64 | dpkg-query boot-image owner, package version, source name/version | No actual VM result; mocked package-query tests only. |
 | Debian 13, x86_64 | Outside selected lab profiles | Development CLI ran and returned OUTSIDE_TARGET. |
 | Kali / Windows / other | Outside selected lab profiles | No live support claimed. |
@@ -62,8 +62,21 @@ References:
 ## Test evidence and remaining work
 
 50 M02 tests passed in the Debian development container, including 11 new
-tests. Ubuntu and CentOS package behaviors are mocked in these tests. Actual
-updated CentOS and Ubuntu VM runs are still required.
+tests. Ubuntu and CentOS package behaviors are mocked in these tests.
+
+### CentOS VM validation (user-provided terminal screenshots)
+
+- 50 tests passed in 0.234 seconds.
+- Target readiness: CANDIDATE; target reasons and preflight errors empty.
+- Running kernel: 6.12.0-267.el10.x86_64; architecture x86_64; Python 3.12.14 (64-bit process).
+- Boot-image RPM: kernel-core-6.12.0-267.el10.x86_64.
+- Source RPM: kernel-6.12.0-267.el10.src.rpm.
+- Exact-build and native ABI verified: false; table role UNKNOWN.
+- Live status UNSUPPORTED; no live comparison performed.
+
+These demonstrate the updated metadata inventory and unit suite on CentOS,
+not attestation of the running binary or independent confirmation of the tested
+commit SHA. Ubuntu VM validation remains pending.
 
 To close actual kernel compatibility acceptance, verify the running binary
 and corresponding trusted distribution build/source artifacts; review the
