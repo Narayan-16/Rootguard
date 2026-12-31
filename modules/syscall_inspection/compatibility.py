@@ -42,5 +42,20 @@ def collect_environment() -> dict:
     }
 
 
+def check_compatibility(reference, observation) -> list[str]:
+    """Compare asserted synthetic identities; not an exact-build attestation."""
+    from .dispatch_scope import TableRole
+
+    reasons = []
+    for name in ("os_id", "kernel_release", "build_id", "architecture", "native_abi", "table_role"):
+        if getattr(reference.identity, name) != getattr(observation.identity, name):
+            reasons.append(f"Identity mismatch: {name}")
+    if reference.identity.table_role is TableRole.UNKNOWN or observation.identity.table_role is TableRole.UNKNOWN:
+        reasons.append("Table role unknown")
+    if reference.region_id != observation.region_id or reference.region_size != observation.region_size:
+        reasons.append("Relocation region mismatch")
+    return reasons
+
+
 if __name__ == "__main__":
     print(json.dumps(collect_environment(), indent=2))

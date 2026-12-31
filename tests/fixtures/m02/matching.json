@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "mode": "SYNTHETIC",
+  "identity": {
+    "os_id": "synthetic",
+    "kernel_release": "test-kernel",
+    "build_id": "fixture-build-01",
+    "architecture": "x86_64",
+    "native_abi": "x86_64",
+    "table_role": "TRACING_METADATA"
+  },
+  "region_id": "toy-region",
+  "region_size": 500,
+  "kind": "observation",
+  "base": 2000,
+  "entries": [
+    [
+      3,
+      2300
+    ],
+    [
+      0,
+      2100
+    ],
+    [
+      1,
+      2200
+    ]
+  ]
+}

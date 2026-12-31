@@ -80,4 +80,4 @@ python3 --version
 ```
 These are preliminary environment observations, not a complete build identity or evidence of live syscall integrity.
 
-**Next task:** environment inventory and kernel feasibility investigation; no implementation claims until validated.
+**Current status (31 December 2026):** Offline synthetic comparison pipeline implemented and 34 M02 tests passed. See [pipeline.md](pipeline.md) for execution instructions, limitations and target VM handoff. Actual live inspection, reference approval and shared controller integration remain pending.
