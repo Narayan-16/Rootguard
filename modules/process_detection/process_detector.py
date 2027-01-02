@@ -1,11 +1,12 @@
 # ============================================================
 # ROOTGUARD | M01 - PROCESS LIST DISCREPANCY DETECTION
-# Narayan Patel | C-DAC PGCP-ITISS | Revision 0.3
+# Narayan Patel | C-DAC PGCP-ITISS | Revision 0.4 (Section 1)
 # ============================================================
 """Compare visible Linux PIDs with two /proc identity samples per pass.
 
-The default scan preserves v0.2. Use --probe-pids to look up numeric PID
-paths once, then verify direct-only candidates during all three passes.
+With --probe-pids, each pass starts with a fresh sweep of numeric paths.
+Each sweep samples a range at different times. Short-lived processes can
+still go unseen between observations.
 All observations depend on the same Linux procfs and visibility policy.
 """
 
@@ -164,43 +165,79 @@ def record_probe_issue(evidence, pid, stage, error):
     info = evidence.probe
     info["read_issues"] += 1
     info["coverage_complete"] = False
+    info["sweeps"][-1]["read_issues"] += 1
     evidence.errors.append({"pid": pid, "reason": str(error), "stage": stage})
     if info["read_issues"] >= MAX_PROBE_ISSUES:
         raise RuntimeError("Too many direct lookup issues to continue safely")
 
 
 def probe_pids(evidence, limit=None):
-    """Discover leaders independently of directory enumeration, once per run."""
-    info = evidence.probe = {
-        "requested_limit": limit, "attempted": 0, "leaders_found": 0,
-        "read_issues": 0, "coverage_complete": False, "stage": "pid_max",
-    }
+    """Discover a fresh set of process leaders for just the current pass."""
+    if evidence.probe is None:
+        evidence.probe = {
+            "requested_limit": limit, "attempted": 0, "leaders_found": 0,
+            "read_issues": 0, "coverage_complete": False,
+            "coverage_scope": "sampled_pid_ranges", "sweeps": [],
+        }
+    info = evidence.probe
+    info["stage"] = "pid_max"
     if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError("The inclusive probe limit must be a positive integer")
+
+    # Keep the original boundary and record each sampled range independently.
     maximum = read_pid_max()
     last = maximum - 1 if limit is None else min(limit, maximum - 1)
-    info.update(pid_max_exclusive=maximum, last_pid=last, stage="discovery")
-    print(f"[*] Direct PID discovery: 1 through {last} (once)", flush=True)
+    if not info["sweeps"]:
+        info.update(pid_max_exclusive=maximum, last_pid=last)
+    number = len(info["sweeps"]) + 1
+    sweep = {
+        "pass_number": number, "pid_max_exclusive": maximum, "last_pid": last,
+        "attempted": 0, "leaders_found": 0, "read_issues": 0, "completed": False,
+    }
+    info["sweeps"].append(sweep)
+    info["stage"] = "discovery"
+    print(f"[*] Direct PID discovery: 1 through {last} (pass {number})", flush=True)
     leaders = set()
     for pid in range(1, last + 1):
-        info["attempted"] = pid
+        # Count even the last attempted path if an I/O failure stops this pass.
+        sweep["attempted"] = pid
+        info["attempted"] += 1
         try:
             if is_process_leader(pid):
                 leaders.add(pid)
+                sweep["leaders_found"] += 1
                 info["leaders_found"] += 1
         except (FileNotFoundError, ProcessLookupError):
-            # Most numbers have no live process. A missing path proves nothing.
-            continue
+            continue  # Most numbers have no live process.
         except (PermissionError, ValueError) as error:
-            record_probe_issue(evidence, pid, "discovery", error)
-        # Unexpected I/O failures propagate to main() and produce ERROR.
+            record_probe_issue(evidence, pid, f"{number}:discovery", error)
 
     if os.getpid() <= last and os.getpid() not in leaders:
         raise RuntimeError("Direct PID lookup could not validate the scanner")
-    info["stage"] = "complete"
-    info["coverage_complete"] = last == maximum - 1 and not info["read_issues"]
+    sweep["completed"] = True
+    info["stage"] = "verification"
     print(f"[+] Direct discovery found {len(leaders)} process leaders")
     return leaders
+
+
+def finish_probe(evidence):
+    """Check all sampled ranges. A later success cannot erase an earlier gap."""
+    info = evidence.probe
+    info["stage"] = "verify_pid_max"
+    info["pid_max_at_end"] = read_pid_max()
+    initial = info["pid_max_exclusive"]
+    sweeps = info["sweeps"]
+    changed = (info["pid_max_at_end"] != initial or
+               any(item["pid_max_exclusive"] != initial for item in sweeps))
+    if changed:
+        evidence.errors.append({"pid": None, "reason": "pid_max changed during scan"})
+    info["coverage_complete"] = (
+        len(sweeps) == TOTAL_PASSES and not changed and not info["read_issues"]
+        and all(item["completed"] and item["attempted"] == initial - 1 for item in sweeps)
+    )
+    info["stage"] = "complete"
+    if not info["coverage_complete"]:
+        print("[!] Direct lookup coverage is incomplete. See direct_probe in JSON.")
 
 
 def direct_identities(pids, evidence, stage):
@@ -286,11 +323,16 @@ def multiple_pass_verification(evidence=None, *, probe=False, probe_limit=None):
         evidence = ScanEvidence()
     if probe_limit is not None and not probe:
         raise ValueError("A probe limit requires direct lookup mode")
-    leaders = probe_pids(evidence, probe_limit) if probe else set()
     for number in range(1, TOTAL_PASSES + 1):
         print(f"\n[*] SCAN PASS {number}/{TOTAL_PASSES}")
         record = {"pass_number": number, "stage": "proc_before"}
         evidence.passes.append(record)
+        if probe:
+            # 5B.1. A PID unused in pass 1 can belong to a new process in pass 2.
+            # Refresh the candidates, but count only verified identities below.
+            record["stage"] = "discovery"
+            leaders = probe_pids(evidence, probe_limit)
+            record["stage"] = "proc_before"
         before, errors_before = get_proc_identities()
         record["errors_before"] = errors_before
         evidence.errors.extend(errors_before)
@@ -339,15 +381,7 @@ def multiple_pass_verification(evidence=None, *, probe=False, probe_limit=None):
             time.sleep(SCAN_INTERVAL)
 
     if probe:
-        info = evidence.probe
-        info["stage"] = "verify_pid_max"
-        info["pid_max_at_end"] = read_pid_max()
-        if info["pid_max_at_end"] != info["pid_max_exclusive"]:
-            info["coverage_complete"] = False
-            evidence.errors.append({"pid": None, "reason": "pid_max changed during scan"})
-        info["stage"] = "complete"
-        if not info["coverage_complete"]:
-            print("[!] Direct lookup coverage is incomplete. See direct_probe in JSON.")
+        finish_probe(evidence)
     return evidence.counts, evidence.uncertain, evidence.errors, TOTAL_PASSES
 
 
@@ -494,7 +528,9 @@ def main(*, probe=False, probe_limit=None):
     print("Collection errors          :", summary["collection_errors"])
     if evidence.probe is not None:
         print("Direct PID checks attempted:", evidence.probe["attempted"])
-        print("Direct coverage complete   :", evidence.probe["coverage_complete"])
+        completed = sum(sweep["completed"] for sweep in evidence.probe["sweeps"])
+        print("Discovery sweeps completed :", completed)
+        print("Sampled ranges complete    :", evidence.probe["coverage_complete"])
     for item in report["findings"]:
         print(f"PID {item['pid']} | Start ticks {item['start_ticks']} | "
               f"Occurrences {item['occurrences']} | {item['status']}")
@@ -504,7 +540,7 @@ def main(*, probe=False, probe_limit=None):
 
     status = report["scan_status"]
     messages = {
-        "MATCH": "Observed PID lists agree for the current Linux view.",
+        "MATCH": "Observed PID lists agree at the sampled times.",
         "REVIEW": "Persistent discrepancies detected. Investigate the listed identities.",
         "UNKNOWN": "Some observations need verification.",
         "ERROR": "Collection failed. See the failed stage in the report.",
@@ -520,7 +556,7 @@ def main(*, probe=False, probe_limit=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe-pids", action="store_true",
-                        help="probe numeric /proc paths once (may take millions of reads)")
+                        help="sweep numeric /proc paths before each pass (may take millions of reads)")
     parser.add_argument("--probe-limit", type=int, metavar="LAST_PID",
                         help="with --probe-pids, stop at this inclusive PID (partial range)")
     args = parser.parse_args()

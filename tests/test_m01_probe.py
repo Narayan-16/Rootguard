@@ -1,4 +1,4 @@
-"""RootGuard M01 v0.3. Synthetic tests for optional direct PID lookups.
+"""RootGuard M01 v0.4. Synthetic tests for optional direct PID lookups.
 
 Run from the repository root with python3 -B tests/test_m01_probe.py -bv.
 No test changes a real process or scans the host PID range.
@@ -57,7 +57,7 @@ class TestM01Probe(unittest.TestCase):
     # 3. Synthetic host: 1 is the scanner, 2 is a thread, 3 is unused.
     # PID 4 may be reachable by direct lookup but absent from the lists.
     def scan(self, *, leaders=None, ticks=None, proc=None, ps=None,
-             bounds=(5, 5), limit=None, enabled=True, expected_exit=0):
+             bounds=(5, 5, 5, 5), limit=None, enabled=True, expected_exit=0):
         if leaders is None:
             leaders = lambda pid: pid in (1, 4)
         if ticks is None:
@@ -91,22 +91,22 @@ class TestM01Probe(unittest.TestCase):
         self.assertEqual(report["scan_status"], "MATCH")
         self.assertNotIn("direct_probe", report)
 
-    def test_pid_max_exclusive_and_one_discovery_sweep(self):
+    def test_pid_max_exclusive_and_three_discovery_sweeps(self):
         def status(pid):
             if pid == 3:
                 raise FileNotFoundError
             return pid == 1
 
         report = self.scan(leaders=status)
-        self.assertEqual(self.lookups, [1, 2, 3, 4])
+        self.assertEqual(self.lookups, [1, 2, 3, 4] * 3)
         self.assertEqual(report["scan_status"], "MATCH")
         self.assertTrue(report["direct_probe"]["coverage_complete"])
-        self.assertEqual(report["direct_probe"]["attempted"], 4)
+        self.assertEqual(report["direct_probe"]["attempted"], 12)
 
     def test_direct_only_identity_seen_three_times_needs_review(self):
         report = self.scan()
         self.assertEqual(report["scan_status"], "REVIEW")
-        self.assertEqual(self.lookups, [1, 2, 3, 4] + [4] * 6)
+        self.assertEqual(self.lookups, [1, 2, 3, 4, 4, 4] * 3)
         self.assertEqual(report["summary"]["persistent_discrepancies"], 1)
         finding, = report["findings"]
         self.assertEqual((finding["pid"], finding["start_ticks"]), (4, 2000))
@@ -117,13 +117,13 @@ class TestM01Probe(unittest.TestCase):
 
     def test_short_range_cannot_claim_full_match(self):
         report = self.scan(limit=3)
-        self.assertEqual(self.lookups, [1, 2, 3])
+        self.assertEqual(self.lookups, [1, 2, 3] * 3)
         self.assertEqual(report["scan_status"], "UNKNOWN")
         self.assertFalse(report["direct_probe"]["coverage_complete"])
         self.assertFalse(report["comparison_complete"])
 
     def test_partial_range_can_still_report_positive_evidence(self):
-        report = self.scan(bounds=(10, 10), limit=4)
+        report = self.scan(bounds=(10, 10, 10, 10), limit=4)
         self.assertEqual(report["scan_status"], "REVIEW")
         self.assertFalse(report["comparison_complete"])
 
@@ -175,7 +175,7 @@ class TestM01Probe(unittest.TestCase):
         report = self.scan(leaders=status)
         self.assertEqual(report["scan_status"], "UNKNOWN")
         self.assertEqual(report["errors"][0]["pid"], 4)
-        self.assertEqual(report["direct_probe"]["read_issues"], 1)
+        self.assertEqual(report["direct_probe"]["read_issues"], 3)
         self.assertFalse(report["comparison_complete"])
 
     def test_missing_scanner_is_a_collection_failure(self):
@@ -184,7 +184,7 @@ class TestM01Probe(unittest.TestCase):
         self.assertFalse(report["direct_probe"]["coverage_complete"])
 
     def test_pid_max_change_removes_full_coverage(self):
-        report = self.scan(bounds=(5, 6), leaders=lambda pid: pid == 1)
+        report = self.scan(bounds=(5, 5, 5, 6), leaders=lambda pid: pid == 1)
         self.assertEqual(report["scan_status"], "UNKNOWN")
         self.assertFalse(report["comparison_complete"])
 
@@ -201,7 +201,103 @@ class TestM01Probe(unittest.TestCase):
         self.assertEqual(report["direct_probe"]["attempted"], 2)
         self.assertEqual(report["direct_probe"]["read_issues"], 2)
 
-    # 5. Viva demonstration with entirely synthetic process observations
+    # 5. Discovery timing. PID 1 is the scanner and starts every sweep.
+    @staticmethod
+    def scripted_leaders(*passes):
+        """Control PID 4 independently for each pass, including direct rechecks."""
+        number = -1
+
+        def status(pid):
+            nonlocal number
+            if pid == 1:
+                number += 1
+                return True
+            if pid != 4:
+                return False
+            event = passes[number]
+            if isinstance(event, Exception):
+                raise event
+            return event
+
+        return status
+
+    def test_late_pid_is_seen_on_passes_two_and_three(self):
+        # The old one-sweep implementation incorrectly returned MATCH.
+        report = self.scan(leaders=self.scripted_leaders(False, True, True))
+        self.assertEqual(report["scan_status"], "UNKNOWN")
+        self.assertFalse(report["comparison_complete"])
+        self.assertEqual(report["summary"]["persistent_discrepancies"], 0)
+        self.assertEqual(report["summary"]["temporary_discrepancies"], 1)
+        finding, = report["findings"]
+        self.assertEqual((finding["pid"], finding["start_ticks"]), (4, 2000))
+        self.assertEqual(finding["direct_only_occurrences"], 2)
+        self.assertEqual([bool(r["direct_only"]) for r in report["passes"]],
+                         [False, True, True])
+
+    def test_pid_first_seen_on_last_pass(self):
+        report = self.scan(leaders=self.scripted_leaders(False, False, True))
+        self.assertEqual(report["scan_status"], "UNKNOWN")
+        self.assertEqual(report["findings"][0]["direct_only_occurrences"], 1)
+        self.assertTrue(report["direct_probe"]["coverage_complete"])
+        self.assertFalse(report["comparison_complete"])
+
+    def test_candidate_set_is_rebuilt_when_pid_exits(self):
+        report = self.scan(leaders=self.scripted_leaders(True, False, False))
+        self.assertEqual(report["scan_status"], "UNKNOWN")
+        self.assertEqual(report["findings"][0]["occurrences"], 1)
+        self.assertEqual(self.lookups, [1, 2, 3, 4, 4, 4] + [1, 2, 3, 4] * 2)
+        self.assertEqual(report["uncertain_processes"], [])
+
+    def test_short_sweeps_keep_per_pass_counts(self):
+        report = self.scan(limit=3)
+        probe = report["direct_probe"]
+        self.assertEqual(probe["coverage_scope"], "sampled_pid_ranges")
+        self.assertEqual(probe["attempted"], 9)
+        self.assertEqual(probe["leaders_found"], 3)
+        self.assertFalse(probe["coverage_complete"])
+        self.assertEqual([s["pass_number"] for s in probe["sweeps"]], [1, 2, 3])
+        for sweep in probe["sweeps"]:
+            self.assertTrue(sweep["completed"])
+            self.assertEqual(sweep["last_pid"], 3)
+            self.assertEqual(sweep["attempted"], 3)
+
+    def test_middle_pass_permission_issue_is_retained(self):
+        report = self.scan(leaders=self.scripted_leaders(False, PermissionError("Denied"), False))
+        self.assertEqual(report["scan_status"], "UNKNOWN")
+        self.assertFalse(report["direct_probe"]["coverage_complete"])
+        self.assertEqual(report["errors"][0]["stage"], "2:discovery")
+        sweeps = report["direct_probe"]["sweeps"]
+        self.assertEqual([s["read_issues"] for s in sweeps], [0, 1, 0])
+
+    def test_pid_max_change_then_restore_is_incomplete(self):
+        report = self.scan(bounds=(5, 7, 5, 5), leaders=lambda pid: pid == 1)
+        self.assertEqual(report["scan_status"], "UNKNOWN")
+        self.assertEqual(report["direct_probe"]["attempted"], 14)
+        self.assertFalse(report["direct_probe"]["coverage_complete"])
+        self.assertIn("pid_max changed", report["errors"][0]["reason"])
+
+    def test_later_discovery_error_keeps_completed_pass(self):
+        report = self.scan(leaders=self.scripted_leaders(True, OSError("I/O"), False),
+                           expected_exit=1)
+        self.assertEqual(report["scan_status"], "ERROR")
+        self.assertEqual(report["summary"]["completed_passes"], 1)
+        self.assertEqual(report["findings"][0]["direct_only_occurrences"], 1)
+        self.assertEqual(report["passes"][-1]["stage"], "discovery")
+        self.assertEqual(report["direct_probe"]["attempted"], 8)
+        self.assertFalse(report["direct_probe"]["sweeps"][-1]["completed"])
+        self.assertFalse(report["direct_probe"]["coverage_complete"])
+
+    def test_error_budget_applies_across_sweeps(self):
+        denied = PermissionError("Denied")
+        with patch.object(self.detector, "MAX_PROBE_ISSUES", 2):
+            report = self.scan(leaders=self.scripted_leaders(denied, denied, True),
+                               expected_exit=1)
+        self.assertEqual(report["scan_status"], "ERROR")
+        self.assertEqual(report["direct_probe"]["read_issues"], 2)
+        self.assertEqual(report["summary"]["completed_passes"], 1)
+        self.assertEqual(len(report["direct_probe"]["sweeps"]), 2)
+
+    # 6. Viva demonstration with entirely synthetic process observations
     def test_direct_pid_202_end_to_end(self):
         # Simulated procfs and ps both list the scanner. PID 202 also has
         # readable files in the synthetic data. No live process is changed.
@@ -232,7 +328,7 @@ class TestM01Probe(unittest.TestCase):
         report = self.read_report()
         self.assertEqual(report["scan_status"], "REVIEW")
         self.assertTrue(report["comparison_complete"])
-        self.assertEqual(report["direct_probe"]["attempted"], 202)
+        self.assertEqual(report["direct_probe"]["attempted"], 606)
         finding, = report["findings"]
         self.assertEqual((finding["pid"], finding["start_ticks"]), (202, 2000))
         self.assertEqual(finding["direct_only_occurrences"], 3)

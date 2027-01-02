@@ -1,10 +1,12 @@
 # M01 · Process list discrepancy detection
 
-**RootGuard · M01 v0.3** · C-DAC PGCP-ITISS · Narayan Patel · Based on M01 v0.2 (`e676a43`)
+**RootGuard · M01 v0.4, Section 1** · C-DAC PGCP-ITISS · Narayan Patel · Based on M01 v0.3 (`01c184f`)
 
 M01 checks for persistent disagreements between the processes reported by Linux `ps` and the process records that the scanner can read. It identifies each process by **PID and start ticks**. A persistent finding asks an analyst to investigate. A scan alone cannot establish whether a rootkit is present.
 
-**New in v0.3** · The optional `--probe-pids` mode opens numeric process paths directly. It can find a readable process record that both listings missed. Normal scans still use the v0.2 method.
+**Changes in Section 1** · Each pass with `--probe-pids` now starts by checking the numeric paths again. The previous version reused the list from a single sweep. A process that started after the scanner passed its PID could therefore go unnoticed in every pass.
+
+For example, suppose PID 4 is unused in pass 1. In passes 2 and 3 the direct reads identify the same process, while both ordinary lists omit it. M01 now records two direct observations and returns `UNKNOWN`. Three observations of the same identity under the same rule are required for `REVIEW`. An ordinary run without `--probe-pids` skips all three sweeps.
 
 [Run the module](#run-the-module) · [Interpret a result](#interpret-a-result) · [Algorithm](#algorithm) · [Integration](#integration) · [Test cases](#test-cases) · [Viva questions](#viva-questions)
 
@@ -39,7 +41,7 @@ Read the final verdict and the path printed next to `[+] Report location:`. The 
 
 ### Direct PID checks
 
-Run a full sweep in Ubuntu. The first command displays the kernel's exclusive PID limit. The scanner makes one discovery sweep followed by three verification passes.
+Run a full sweep in Ubuntu. The first command displays the kernel's exclusive PID limit. The scanner makes three discovery sweeps, one at the start of each pass. At `pid_max = 4194304` this means 12,582,909 discovery attempts. Allow extra time for the full scan.
 
 ```bash
 cat /proc/sys/kernel/pid_max
@@ -87,7 +89,7 @@ Why did the count increase to 51 while `new_pids` stayed empty? The scanner comp
 
 ```mermaid
 flowchart TD
-    A{"Direct mode?"} -->|Yes| B["Discover process leaders once"]
+    A{"Direct mode?"} -->|Yes| B["Discover leaders for this pass"]
     A -->|No| C["Read first proc snapshot"]
     B --> C
     C --> D["Recheck unlisted leaders if enabled"]
@@ -97,13 +99,13 @@ flowchart TD
     G --> H["Compare identities and count each kind separately"]
     H --> I{"Three passes complete?"}
     I -->|No| J["Wait 0.5 seconds"]
-    J --> C
+    J --> A
     I -->|Yes| K["Classify results and write JSON"]
 ```
 
 ### Discovery in direct mode
 
-1. Read `pid_max` and try `/proc/<pid>/status` for numbers from 1 to `pid_max - 1`, or through a smaller requested bound. This sweep happens once so it does not multiply millions of path checks by three.
+1. Read `pid_max` and try `/proc/<pid>/status` for numbers from 1 to `pid_max - 1`, or through a smaller requested bound. Repeat at the start of every pass and record each range separately. Recheck the kernel limit after the final comparison.
 2. Check that `Pid` is the requested number and `Tgid` equals `Pid`. This excludes worker threads whose numeric paths can be opened even when the threads do not appear in an ordinary directory listing.
 3. An unused numeric path is expected. A denied or malformed record leaves a coverage gap. The scanner aborts after 64 recorded direct read issues or an unexpected I/O failure. If the scanner's PID is in range, discovery must find it.
 4. Discovery supplies candidates only. A finding requires stable identities in the verification passes below. A fatal collector error stops the scan and preserves evidence from earlier completed passes when the report can be saved.
@@ -149,7 +151,7 @@ The numbered sections below refer to [process_detector.py](./process_detector.py
 | 4A | `get_start_ticks(pid)` | Read and validate the PID and start ticks in a binary stat record. |
 | 4B | `get_proc_identities()` | Return readable identities and per-PID issues. Require the scanner to be visible. |
 | 4C | `read_pid_max()`, `is_process_leader()` | Validate the upper boundary and identify process leaders. |
-| 4C | `probe_pids()`, `direct_identities()` | Discover numeric paths once, then check selected identities around each `ps` call. |
+| 4C | `probe_pids()`, `direct_identities()` | Refresh the numeric paths for each pass and verify selected identities around its `ps` call. |
 | 4C | `record_probe_issue()` | Record the PID, failure stage and reason, and bound error accumulation. |
 | 5A | `compare_processes()` | Return missing identities and uncertain PID numbers. Optionally record pass details. |
 | 5B | `ScanEvidence` | Retain counts, uncertain PIDs, errors and pass records across the run. |
@@ -181,15 +183,16 @@ Run M01 from the repository root. Read the exact path printed by the current inv
 
 | Field | Meaning |
 |---|---|
-| `direct_probe` | Records `requested_limit`, `pid_max_exclusive`, `last_pid`, `attempted`, `leaders_found`, `read_issues`, `stage` and `coverage_complete`. Compare `pid_max_at_end` when present. A failure may leave some fields absent. |
+| `direct_probe` | Records the requested limit, initial range, final PID limit when available, stage and coverage. `attempted` counts discovery attempts across all sweeps, excluding rechecks. `leaders_found` sums sightings, so the same PID can contribute once per sweep. `read_issues` includes discovery and verification issues. |
+| `direct_probe.sweeps[]` | Per-pass range, discovery attempts, leaders, read issues and completion. A bounded sweep can finish with incomplete range coverage. |
 | `passes[].direct_only` | Pairs of PID and start ticks that satisfied the direct-only rule in the pass. |
 | `passes[].direct_uncertain_pids` | PID numbers whose direct checks could not confirm a stable leader. |
 | `findings[].direct_only_occurrences` | Number of direct-only observations of this identity. |
 | `findings[].listed_missing_ps_occurrences` | Number of listed omissions of this identity. |
 
-`occurrences` is the sum of both counts. Read the finding's `status` instead of inferring persistence from the sum. `coverage_complete` applies to direct discovery. `comparison_complete` also includes uncertainty from the other checks. A failed scan can omit later fields.
+`occurrences` is the sum of both counts. Read the finding's `status` instead of inferring persistence from the sum. `coverage_scope` is `sampled_pid_ranges`. `coverage_complete` requires three full sweeps, no direct read issues and a stable observed PID limit. It does not guarantee continuous monitoring. `comparison_complete` also includes uncertainty from the other checks. A failed scan can omit later fields.
 
-The pass stage advances through `proc_before`, optionally `direct_before`, `ps`, `proc_after`, optionally `direct_after`, `comparison` and `complete`. A completed record includes `matched`, `stable`, `new_pids`, `disappeared_pids`, `possible_pid_reuse`, `missing_in_ps`, `only_in_ps`, `unreadable_pids`, `errors_before` and `errors_after`.
+The pass stage starts with `discovery` in direct mode and advances through `proc_before`, optionally `direct_before`, `ps`, `proc_after`, optionally `direct_after`, `comparison` and `complete`. A completed record includes `matched`, `stable`, `new_pids`, `disappeared_pids`, `possible_pid_reuse`, `missing_in_ps`, `only_in_ps`, `unreadable_pids`, `errors_before` and `errors_after`.
 
 <details>
 <summary>Example for a team controller · run M01 and read its own JSON output</summary>
@@ -234,7 +237,15 @@ Run all three suites from the repository root in Ubuntu. The new suite uses arti
 python3 -B -m unittest discover -s tests -p 'test_*.py' -bv
 ```
 
-**v0.3 verification** · 45 tests passed on Linux with Python 3.12.16, comprising the original 12, 13 review tests and 20 direct-probe tests. On 28 December 2026, one Linux validation run produced the following results. The times depend on the workload and system.
+**Section 1 verification** · 53 tests passed on Linux with Python 3.12.16. The suite includes eight new timing and reporting tests. The existing direct tests now expect a sweep in each pass. To see how the scanner handles a late process, run the synthetic test below.
+
+```bash
+python3 -B tests/test_m01_probe.py TestM01Probe.test_late_pid_is_seen_on_passes_two_and_three -v
+```
+
+The simulated scan should show two direct observations, one temporary discrepancy and `UNKNOWN`. The test should end in `OK`. In a separate Linux check, a limit of 4,096 produced 12,288 discovery attempts and `UNKNOWN`. The full sweep across three passes took about 42 seconds for 12,582,909 attempts on that test host. Timings and observations vary by host.
+
+**Historical v0.3 verification** · 45 tests passed on Linux with Python 3.12.16, comprising the original 12, 13 review tests and 20 direct-probe tests. On 28 December 2026, one Linux validation run produced the following results. The times depend on the workload and system.
 
 | Mode | Direct paths attempted | Observed verdict | Elapsed time |
 |---|---:|---|---:|
@@ -291,7 +302,7 @@ Test file · [test_m01_review.py](../../tests/test_m01_review.py)
 </details>
 
 <details>
-<summary>Direct lookup suite · 20 passed</summary>
+<summary>Direct lookup suite · 28 passed</summary>
 
 Test file · [test_m01_probe.py](../../tests/test_m01_probe.py)
 
@@ -301,7 +312,7 @@ Test file · [test_m01_probe.py](../../tests/test_m01_probe.py)
 | `test_malformed_or_mismatched_status_is_rejected` | Reject missing, mismatched or invalid status fields. | Pass |
 | `test_invalid_kernel_boundary_is_rejected` | Reject impossible or malformed PID limits. | Pass |
 | `test_default_scan_skips_direct_lookup` | Keep direct lookups disabled in the standard scan. | Pass |
-| `test_pid_max_exclusive_and_one_discovery_sweep` | Stop below pid_max and sweep the numeric range once. | Pass |
+| `test_pid_max_exclusive_and_three_discovery_sweeps` | Stop below pid_max and cover the numeric range in all three passes. | Pass |
 | `test_direct_only_identity_seen_three_times_needs_review` | Require three direct observations of one identity for REVIEW. | Pass |
 | `test_short_range_cannot_claim_full_match` | Prevent MATCH when a bounded sweep leaves a gap. | Pass |
 | `test_partial_range_can_still_report_positive_evidence` | Keep a persistent finding visible despite the range limit. | Pass |
@@ -316,6 +327,14 @@ Test file · [test_m01_probe.py](../../tests/test_m01_probe.py)
 | `test_pid_max_change_removes_full_coverage` | Withdraw complete coverage if the kernel limit changes. | Pass |
 | `test_unexpected_io_error_is_reported` | Return ERROR when the numeric lookup encounters unexpected I/O failures. | Pass |
 | `test_repeated_access_failures_stop_early` | Stop excessive failed lookups and preserve the error evidence. | Pass |
+| `test_late_pid_is_seen_on_passes_two_and_three` | Record two observations for a PID first seen in pass 2. | Pass |
+| `test_pid_first_seen_on_last_pass` | Record one observation for a PID first seen in pass 3. | Pass |
+| `test_candidate_set_is_rebuilt_when_pid_exits` | Retain prior evidence and drop stale candidates. | Pass |
+| `test_short_sweeps_keep_per_pass_counts` | Record totals and bounds for each limited sweep. | Pass |
+| `test_middle_pass_permission_issue_is_retained` | Keep the read error when a later pass succeeds. | Pass |
+| `test_pid_max_change_then_restore_is_incomplete` | Detect an observed limit change even when it later returns to its initial value. | Pass |
+| `test_later_discovery_error_keeps_completed_pass` | Preserve earlier findings when discovery fails in pass 2. | Pass |
+| `test_error_budget_applies_across_sweeps` | Count direct read issues across the scan. | Pass |
 | `test_direct_pid_202_end_to_end` | Run the synthetic PID 202 example through parsing, three passes and JSON verification. | Pass |
 
 </details>
@@ -324,7 +343,7 @@ Test file · [test_m01_probe.py](../../tests/test_m01_probe.py)
 
 | Symptom | Check first |
 |---|---|
-| Fewer than 45 M01 tests | Confirm that `test_process_detector.py`, `test_m01_review.py` and `test_m01_probe.py` are under `tests/`. Use discovery to run all three. |
+| Fewer than 53 M01 tests | Confirm that `test_process_detector.py`, `test_m01_review.py` and `test_m01_probe.py` are under `tests/`. Use discovery to run all three. |
 | `ps` failed | Check `ps --version` and `ls -l /usr/bin/ps /bin/ps` inside Ubuntu. M01 searches those two directories. |
 | Report could not be saved | Check free space and write access to the repository’s `reports/` folder. Do not reuse a previous report. |
 | Repeated UNKNOWN results | Compare the affected PID numbers with the read errors and the before/after observations. Repeat under a quieter workload. |
@@ -332,8 +351,8 @@ Test file · [test_m01_probe.py](../../tests/test_m01_probe.py)
 ## Limits and next steps
 
 - **Shared visibility.** Linux `ps` reads procfs. All three checks depend on the same kernel. If both enumeration and numeric lookups omit the same process, M01 can still miss it. The user's access, the procfs mount and the PID namespace limit coverage. Under WSL the result applies to the visible Linux environment. A MATCH cannot rule out a rootkit or assess the Windows host.
-- **Timing.** The observations occur sequentially. Short-lived processes can appear between them. A PID allocated after its number was checked can escape the direct discovery sweep. Clock ticks reduce PID reuse ambiguity but have finite resolution. A single disappearance alone does not establish why a process became unavailable.
-- **Cost.** Three completed passes require six `/proc` enumerations, three helper processes and two half-second waits. The optional sweep adds work proportional to the PID range, even on a quiet machine. The five-second timeout applies only to each ps invocation.
+- **Timing.** The observations occur sequentially. Short-lived processes can appear between them. A new PID can be observed on a later sweep if it remains readable. A process that runs only between checks or starts after its final check can still go unseen. Clock ticks reduce PID reuse ambiguity but have finite resolution. A single disappearance alone does not establish why a process became unavailable.
+- **Cost.** Three completed passes require six `/proc` enumerations, three helper processes and two half-second waits. Each of the three optional sweeps adds work proportional to the PID range, even on a quiet machine. The five-second timeout applies only to each ps invocation.
 - **Future work.** Add an explicit report schema version and a machine-readable output option. Exercise the scanner in a controlled Linux VM with different visibility settings and workloads. Measure runtime and rates of inconclusive results before adjusting the default timing.
 
 ## Viva questions
