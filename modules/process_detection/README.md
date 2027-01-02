@@ -1,8 +1,10 @@
 # M01 · Process list discrepancy detection
 
-**RootGuard · M01 v0.4, Section 1** · C-DAC PGCP-ITISS · Narayan Patel · Based on M01 v0.3 (`01c184f`)
+**RootGuard · M01 v0.4, Section 2** · C-DAC PGCP-ITISS · Narayan Patel · Based on Section 1 (`2c6444a`)
 
 M01 checks for persistent disagreements between the processes reported by Linux `ps` and the process records that the scanner can read. It identifies each process by **PID and start ticks**. A persistent finding asks an analyst to investigate. A scan alone cannot establish whether a rootkit is present.
+
+**Changes in Section 2** · The team scanner can call [`scan()`](#integration) to get a Python dictionary. The command line still prints progress and saves a standalone JSON report. Both paths use the same checks and classification rules.
 
 **Changes in Section 1** · Each pass with `--probe-pids` now starts by checking the numeric paths again. The previous version reused the list from a single sweep. A process that started after the scanner passed its PID could therefore go unnoticed in every pass.
 
@@ -157,15 +159,54 @@ The numbered sections below refer to [process_detector.py](./process_detector.py
 | 5B | `ScanEvidence` | Retain counts, uncertain PIDs, errors and pass records across the run. |
 | 5B | `multiple_pass_verification()` | Collect both snapshots around each `ps` invocation and aggregate evidence. |
 | 6A | `save_report()` | Write a temporary file in the report directory, then publish the completed JSON. |
-| 6A | `generate_json_report()` | Determine status and completeness, save the report and return its dictionary. |
-| 6B | `main()` | Handle platform checks and failures, classify candidates, print the summary and return an exit code. |
+| 6A | `_build_report()` | Build the result in memory and determine status and completeness. |
+| 6B | `_run_scan()` | Check the platform, gather observations and classify candidates. |
+| 6C | `scan()` | Return one module result for the central scanner without printing or saving. |
+| 6D | `main()` | Save the standalone report, print the summary and return the execution code. |
 | 7 | `__main__` | Parse the optional probe flags and return the execution code. |
 
 ## Integration
 
+### Use M01 from the central scanner
+
+Run this example from the project root in Ubuntu. Only the caller prints the output.
+
+```python
+from modules.process_detection import scan
+
+result = scan()
+print(result["module_id"], result["status"])
+print("Comparison complete", result["comparison_complete"])
+print("Completed passes", result["evidence"]["summary"]["completed_passes"])
+```
+
+The package exports `scan` in [__init__.py](./__init__.py). An import starts no scan. Each call creates fresh evidence. M01 returns a dictionary that the controller can include in its combined JSON report. It leaves the terminal, report directory and database to the caller.
+
+| Call | Checks performed |
+|---|---|
+| `scan()` | Three ordinary passes with `ps` and the two surrounding procfs observations. No numeric sweep. |
+| `scan(probe=True)` | Also sweep the current PID range in each pass. This can take several minutes. |
+| `scan(probe=True, probe_limit=1000)` | Limit each sweep to PIDs up to 1000 inclusive. A shortened range leaves coverage incomplete. |
+
+Use a Boolean for `probe` and a positive integer for `probe_limit`. A limit requires `probe=True`. Invalid arguments raise `TypeError` or `ValueError` before acquiring any observations. An unsupported operating system returns `UNSUPPORTED`. A failed collector returns `ERROR` with any earlier observations retained.
+
+| Team result field | Meaning |
+|---|---|
+| `module_id`, `module_name` | `M01` and the module name. |
+| `timestamp`, `execution_time_seconds` | ISO 8601 UTC report time and elapsed seconds measured with a monotonic clock. |
+| `status`, `comparison_complete` | The same verdict and coverage flag as the standalone report. `REVIEW` can accompany incomplete coverage. |
+| `findings`, `errors` | Lists of observations and structured collection issues, including PID and reason for each issue. |
+| `evidence` | Environment, observation scope, summary, uncertain processes, pass records, `direct_probe_requested` and any `direct_probe` details. |
+
+The central scanner calls `scan()` without arguments. Its default result describes the ordinary checks only. A `MATCH` covers the views sampled in the caller's Linux environment. All checks share the same procfs trust boundary.
+
+**Team merge note** · The `chore/project-scaffold` branch has a starter M01 that always returns `UNSUPPORTED`. Keep the implemented detector when integrating those branches. Replace the starter assertion in `tests/test_process.py` with a simulated unsupported platform case, covered here by `TestM01Scan.test_unsupported_platform`. The interface matches the scaffold's module fields and works before the shared `core` package is present.
+
+### Use M01 as a standalone command
+
 Run M01 from the repository root. Read the exact path printed by the current invocation. The filename follows `reports/M01_Report_*.json`. A failed write or a concurrent scan can make a directory-wide search for the newest file misleading.
 
-### JSON fields
+### Standalone JSON fields
 
 | Field | Type and meaning |
 |---|---|
@@ -194,47 +235,18 @@ Run M01 from the repository root. Read the exact path printed by the current inv
 
 The pass stage starts with `discovery` in direct mode and advances through `proc_before`, optionally `direct_before`, `ps`, `proc_after`, optionally `direct_after`, `comparison` and `complete`. A completed record includes `matched`, `stable`, `new_pids`, `disappeared_pids`, `possible_pid_reuse`, `missing_in_ps`, `only_in_ps`, `unreadable_pids`, `errors_before` and `errors_after`.
 
-<details>
-<summary>Example for a team controller · run M01 and read its own JSON output</summary>
-
-Run this Python example from the repository root. It launches one new scan. It can read an error report even when the scanner exits with code 1.
-
-```python
-import json
-import subprocess
-import sys
-from pathlib import Path
-
-run = subprocess.run(
-    [sys.executable, "-B", "modules/process_detection/process_detector.py"],
-    capture_output=True,
-    text=True,
-)
-prefix = "[+] Report location: "
-paths = [line[len(prefix):] for line in run.stdout.splitlines() if line.startswith(prefix)]
-if len(paths) != 1:
-    raise RuntimeError(run.stderr or run.stdout or "M01 produced no report path")
-
-report = json.loads(Path(paths[0]).read_text(encoding="utf-8"))
-if report["module_id"] != "M01":
-    raise ValueError("Unexpected module identifier")
-
-print("Exit code", run.returncode)
-print("Verdict", report["scan_status"])
-print("Complete", report["comparison_complete"])
-print("Completed passes", report["summary"]["completed_passes"])
-```
-
-The adapter uses the ordinary scan. Append `"--probe-pids"` to its command list to enable direct discovery. If it changes, update this adapter. Keep the return code alongside the parsed result and retain failure details for the operator.
-
-</details>
-
 ## Test cases
 
-Run all three suites from the repository root in Ubuntu. The new suite uses artificial observations, including a synthetic process missing from both lists. Test reports stay in temporary directories.
+Run all four M01 suites from the repository root in Ubuntu. The tests use simulated observations, including a synthetic process missing from both lists. Test reports stay in temporary directories.
 
 ```bash
 python3 -B -m unittest discover -s tests -p 'test_*.py' -bv
+```
+
+**Section 2 verification** · 66 tests passed in a Linux environment with Python 3.12.16. The 13 interface tests cover the public import, result format, failure handling, direct lookups, output isolation and agreement with the command line. To run just these tests, use the following command.
+
+```bash
+python3 -B -m unittest discover -s tests -p 'test_m01_scan.py' -bv
 ```
 
 **Section 1 verification** · 53 tests passed on Linux with Python 3.12.16. The suite includes eight new timing and reporting tests. The existing direct tests now expect a sweep in each pass. To see how the scanner handles a late process, run the synthetic test below.
@@ -339,11 +351,34 @@ Test file · [test_m01_probe.py](../../tests/test_m01_probe.py)
 
 </details>
 
+<details>
+<summary>Section 2 · 13 scanner interface tests</summary>
+
+Test file · [test_m01_scan.py](../../tests/test_m01_scan.py)
+
+| Test | Expected behavior | Result |
+|---|---|---|
+| `test_package_import_is_quiet` | Import the callable without a scan or report. | Pass |
+| `test_zero_argument_contract` | Return all nine fields, a UTC timestamp and elapsed time from the ordinary scan. | Pass |
+| `test_caller_output_is_preserved` | Leave other code's output visible. | Pass |
+| `test_independent_calls_have_fresh_evidence` | Keep results isolated across calls. | Pass |
+| `test_review_with_incomplete_evidence` | Retain a persistent finding even when another PID cannot be read. | Pass |
+| `test_temporary_omission_is_unknown` | Treat one omission as inconclusive. | Pass |
+| `test_uncertain_pid_is_preserved` | Carry an uncertain PID into the team result. | Pass |
+| `test_failed_pass_keeps_m01_identity` | Return M01, the failed stage and earlier evidence on error. | Pass |
+| `test_unsupported_platform` | Skip both collectors on a simulated non-Linux system. | Pass |
+| `test_direct_scan_exposes_three_sweeps` | Return sweep coverage and a synthetic direct-only finding. | Pass |
+| `test_partial_range_prevents_match` | Keep incomplete numeric coverage visible. | Pass |
+| `test_invalid_options_skip_collection` | Reject invalid options before checking processes. | Pass |
+| `test_cli_and_api_agree` | Preserve the same evidence and verdict in the two output formats. | Pass |
+
+</details>
+
 ## Troubleshooting
 
 | Symptom | Check first |
 |---|---|
-| Fewer than 53 M01 tests | Confirm that `test_process_detector.py`, `test_m01_review.py` and `test_m01_probe.py` are under `tests/`. Use discovery to run all three. |
+| Fewer than 66 M01 tests | Confirm that `test_process_detector.py`, `test_m01_review.py`, `test_m01_probe.py` and `test_m01_scan.py` are under `tests/`. Use discovery to run all four. |
 | `ps` failed | Check `ps --version` and `ls -l /usr/bin/ps /bin/ps` inside Ubuntu. M01 searches those two directories. |
 | Report could not be saved | Check free space and write access to the repository’s `reports/` folder. Do not reuse a previous report. |
 | Repeated UNKNOWN results | Compare the affected PID numbers with the read errors and the before/after observations. Repeat under a quieter workload. |
@@ -353,7 +388,7 @@ Test file · [test_m01_probe.py](../../tests/test_m01_probe.py)
 - **Shared visibility.** Linux `ps` reads procfs. All three checks depend on the same kernel. If both enumeration and numeric lookups omit the same process, M01 can still miss it. The user's access, the procfs mount and the PID namespace limit coverage. Under WSL the result applies to the visible Linux environment. A MATCH cannot rule out a rootkit or assess the Windows host.
 - **Timing.** The observations occur sequentially. Short-lived processes can appear between them. A new PID can be observed on a later sweep if it remains readable. A process that runs only between checks or starts after its final check can still go unseen. Clock ticks reduce PID reuse ambiguity but have finite resolution. A single disappearance alone does not establish why a process became unavailable.
 - **Cost.** Three completed passes require six `/proc` enumerations, three helper processes and two half-second waits. Each of the three optional sweeps adds work proportional to the PID range, even on a quiet machine. The five-second timeout applies only to each ps invocation.
-- **Future work.** Add an explicit report schema version and a machine-readable output option. Exercise the scanner in a controlled Linux VM with different visibility settings and workloads. Measure runtime and rates of inconclusive results before adjusting the default timing.
+- **Future work.** Validate all four modules together in the team scanner. Exercise the scanner in Ubuntu and CentOS Stream 10 guests under VirtualBox with different visibility settings and workloads. Measure runtime and rates of inconclusive results before adjusting the default timing.
 
 ## Viva questions
 
